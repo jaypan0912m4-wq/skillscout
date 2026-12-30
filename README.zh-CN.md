@@ -162,3 +162,7 @@ certutil -hashfile SkillScout_<version>_x64-setup.exe SHA256
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 友情链接
+
+- [LINUX DO](https://linux.do) — 本项目在该社区分享
