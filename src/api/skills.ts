@@ -1,11 +1,15 @@
 import type {
   AgentCatalogResponse,
   AgentMetadataResponse,
+  BackupRecord,
   CheckEnvironmentResponse,
   CommandResult,
+  ConflictReport,
+  GuardSettings,
   InstallDefaultsResponse,
   LeaderboardPage,
   LeaderboardView,
+  MutationInspectRequest,
   Scope,
   SkillInstallRequest,
   SkillRemoveRequest,
@@ -33,6 +37,11 @@ export interface SkillsApi {
   skillTree(path: string): Promise<SkillTreeResponse>;
   readSkillFile(path: string, relativePath: string): Promise<string>;
   setNetworkProxy(proxy?: string): Promise<void>;
+  inspectSkillMutation(request: MutationInspectRequest): Promise<ConflictReport>;
+  listSkillBackups(): Promise<BackupRecord[]>;
+  restoreSkillBackup(backupId: string): Promise<BackupRecord>;
+  getGuardSettings(): Promise<GuardSettings>;
+  setGuardSettings(settings: GuardSettings): Promise<GuardSettings>;
 }
 
 function getNpxBinaryName() {
@@ -178,6 +187,21 @@ function createTauriSkillsApi(): SkillsApi {
     },
     setNetworkProxy(proxy) {
       return invokeTauri<void>("set_network_proxy", { proxy: proxy ?? null });
+    },
+    inspectSkillMutation(request) {
+      return invokeTauri<ConflictReport>("inspect_skill_mutation", { request });
+    },
+    listSkillBackups() {
+      return invokeTauri<BackupRecord[]>("list_skill_backups");
+    },
+    restoreSkillBackup(backupId) {
+      return invokeTauri<BackupRecord>("restore_skill_backup", { backupId });
+    },
+    getGuardSettings() {
+      return invokeTauri<GuardSettings>("get_guard_settings");
+    },
+    setGuardSettings(settings) {
+      return invokeTauri<GuardSettings>("set_guard_settings", { settings });
     },
   };
 }

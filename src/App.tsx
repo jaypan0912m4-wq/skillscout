@@ -12,10 +12,12 @@ import { buildInstallArgs, buildRemoveArgs, buildUpdateArgs, createSkillsApi } f
 import { AppShell } from "./components/AppShell";
 import { CommandDrawer, type CommandLogFocus } from "./components/CommandDrawer";
 import { ConfirmDialog, type ConfirmDialogState } from "./components/ConfirmDialog";
+import { ConflictDialog, type ConflictDialogState } from "./components/ConflictDialog";
 import { Sheet } from "./components/Sheet";
 import { SkillPreviewDialog, type SkillPreviewState } from "./components/SkillPreviewDialog";
 import { SkillPagePreview, type PagePreviewState } from "./components/SkillPagePreview";
 import { createTranslator, getInitialLocale, persistLocale } from "./i18n";
+import { agentSkillDirs } from "./utils/guard";
 import { normalizeProxyUrl } from "./utils/proxy";
 import type {
   AgentCatalogResponse,
@@ -27,9 +29,15 @@ import type {
   InstallDraft,
   Locale,
   Scope,
+  BackupRecord,
+  GuardSettings,
+  MutationKind,
   SkillInstallRequest,
   SkillRecord,
+  SkillRemoveRequest,
   SkillSearchResult,
+  SkillUpdateRequest,
+  SkillsMutationResponse,
   UserSettings,
   ViewId,
 } from "./types";
@@ -141,6 +149,12 @@ export default function App() {
   const [installedParsed, setInstalledParsed] = useState(true);
   const [installedLoading, setInstalledLoading] = useState(false);
   const [confirmState, setConfirmState] = useState<ConfirmDialogState | null>(null);
+  const [conflictState, setConflictState] = useState<ConflictDialogState | null>(null);
+  const [guardSettings, setGuardSettings] = useState<GuardSettings>({
+    protectedPatterns: ["claude-mem*", "orca-cli", "orca-computer-use", "orca-per-workspace-env", "orchestration"],
+    backupRetention: 20,
+  });
+  const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [mutationBusy, setMutationBusy] = useState(false);
   const [previewState, setPreviewState] = useState<SkillPreviewState | null>(null);
   const [agentCatalog, setAgentCatalog] = useState<AgentCatalogResponse>(initialAgentCatalog);
@@ -370,8 +384,39 @@ export default function App() {
   }, [checkEnvironment, loadAgentMetadata]);
 
   useEffect(() => {
-    void checkAppUpdate();
-  }, [checkAppUpdate]);
+    void appUpdateApi
+      .getCurrentAppVersion()
+      .then((currentVersion) => {
+        setAppUpdate((current) => ({
+          ...current,
+          phase: "disabled",
+          currentVersion,
+          error: undefined,
+        }));
+      })
+      .catch(() => {
+        setAppUpdate((current) => ({
+          ...current,
+          phase: "disabled",
+          error: undefined,
+        }));
+      });
+  }, [appUpdateApi]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [settingsResponse, backupResponse] = await Promise.all([
+          api.getGuardSettings(),
+          api.listSkillBackups(),
+        ]);
+        setGuardSettings(settingsResponse);
+        setBackups(backupResponse);
+      } catch {
+        // Browser mode has no Tauri runtime.
+      }
+    })();
+  }, [api]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -400,9 +445,96 @@ export default function App() {
     setConfirmState(null);
   }
 
+  async function refreshBackups() {
+    try {
+      setBackups(await api.listSkillBackups());
+    } catch {
+      // Ignore backup listing failures outside the desktop runtime.
+    }
+  }
+
+  async function inspectThenRun(
+    kind: MutationKind,
+    skillNames: string[],
+    scope: Scope,
+    projectPath: string | undefined,
+    agents: string[],
+    operationLabel: string,
+    run: (overrides: { overrideConflicts: boolean; overrideProtected: boolean }) => Promise<SkillsMutationResponse>,
+    afterSuccess: () => Promise<void>,
+  ) {
+    const dirs = agentSkillDirs(agentCatalog.agents, agents, scope, projectPath);
+    try {
+      const report = await api.inspectSkillMutation({
+        kind,
+        skillNames,
+        scope,
+        projectPath,
+        agentSkillDirs: dirs,
+      });
+      if (report.conflicts.length > 0) {
+        setConfirmState(null);
+        setConflictState({
+          report,
+          operationLabel,
+          onProceed: async (overrideProtected) => {
+            setConflictState(null);
+            await executeMutation(run, afterSuccess, {
+              overrideConflicts: true,
+              overrideProtected,
+            });
+          },
+        });
+        return;
+      }
+    } catch {
+      // If inspect is unavailable, the backend mutation command still enforces the guard.
+    }
+
+    await executeMutation(run, afterSuccess, {
+      overrideConflicts: false,
+      overrideProtected: false,
+    });
+  }
+
+  async function executeMutation(
+    run: (overrides: { overrideConflicts: boolean; overrideProtected: boolean }) => Promise<SkillsMutationResponse>,
+    afterSuccess: () => Promise<void>,
+    overrides: { overrideConflicts: boolean; overrideProtected: boolean },
+  ) {
+    setMutationBusy(true);
+    try {
+      const response = await run(overrides);
+      if (response.blocked && response.conflictReport) {
+        setConflictState({
+          report: response.conflictReport,
+          operationLabel: t("conflict.operation"),
+          onProceed: async (overrideProtected) => {
+            setConflictState(null);
+            await executeMutation(run, afterSuccess, {
+              overrideConflicts: true,
+              overrideProtected,
+            });
+          },
+        });
+        return;
+      }
+      await afterSuccess();
+      await refreshBackups();
+    } finally {
+      setMutationBusy(false);
+    }
+  }
+
   function requestInstall(request: SkillInstallRequest) {
     if (mutationBusy) return;
     const args = buildInstallArgs(request);
+    const dirs = agentSkillDirs(
+      agentCatalog.agents,
+      request.agents,
+      request.scope,
+      request.projectPath,
+    );
     setConfirmState({
       title: t("confirm.installTitle"),
       confirmLabel: t("confirm.executeInstall"),
@@ -422,29 +554,43 @@ export default function App() {
         appendCommand(pendingCommand);
         setLogFocus({ commandId: pendingCommand.id, filter: "add" });
         setLogOpen(true);
-        setMutationBusy(true);
         setConfirmState(null);
-        try {
-          const response = await api.skillsAdd({ ...request, commandId: pendingCommand.id });
-          replaceCommand(pendingCommand.id, response.command);
-          await loadInstalled(request.scope, [], request.projectPath);
-          setInstallSheet((current) => ({ ...current, open: false }));
-        } finally {
-          setMutationBusy(false);
-        }
+        await inspectThenRun(
+          "install",
+          request.skillNames,
+          request.scope,
+          request.projectPath,
+          request.agents,
+          t("common.install"),
+          async (overrides) => {
+            const response = await api.skillsAdd({
+              ...request,
+              commandId: pendingCommand.id,
+              agentSkillDirs: dirs,
+              ...overrides,
+            });
+            replaceCommand(pendingCommand.id, response.command);
+            return response;
+          },
+          async () => {
+            await loadInstalled(request.scope, [], request.projectPath);
+            setInstallSheet((current) => ({ ...current, open: false }));
+          },
+        );
       },
     });
   }
 
   function requestRemove(skill: SkillRecord) {
     if (mutationBusy) return;
-    const request = {
+    const request: SkillRemoveRequest = {
       skillName: skill.name,
       agents: skill.agents,
       scope: skill.scope,
       projectPath: skill.scope === "project" ? loadLastProjectPath() || undefined : undefined,
     };
     const args = buildRemoveArgs(request);
+    const dirs = agentSkillDirs(agentCatalog.agents, request.agents, request.scope, request.projectPath);
     setConfirmState({
       title: t("confirm.removeTitle"),
       confirmLabel: t("confirm.executeRemove"),
@@ -460,28 +606,42 @@ export default function App() {
         appendCommand(pendingCommand);
         setLogFocus({ commandId: pendingCommand.id, filter: "remove" });
         setLogOpen(true);
-        setMutationBusy(true);
         setConfirmState(null);
-        try {
-          const response = await api.skillsRemove({ ...request, commandId: pendingCommand.id });
-          replaceCommand(pendingCommand.id, response.command);
-          await loadInstalled(skill.scope);
-        } finally {
-          setMutationBusy(false);
-        }
+        await inspectThenRun(
+          "remove",
+          [skill.name],
+          skill.scope,
+          request.projectPath,
+          request.agents,
+          t("common.remove"),
+          async (overrides) => {
+            const response = await api.skillsRemove({
+              ...request,
+              commandId: pendingCommand.id,
+              agentSkillDirs: dirs,
+              ...overrides,
+            });
+            replaceCommand(pendingCommand.id, response.command);
+            return response;
+          },
+          async () => {
+            await loadInstalled(skill.scope);
+          },
+        );
       },
     });
   }
 
   function requestUpdate(skill: SkillRecord) {
     if (mutationBusy) return;
-    const request = {
+    const request: SkillUpdateRequest = {
       skillName: skill.name,
       agents: skill.agents,
       scope: skill.scope,
       projectPath: skill.scope === "project" ? loadLastProjectPath() || undefined : undefined,
     };
     const args = buildUpdateArgs(request);
+    const dirs = agentSkillDirs(agentCatalog.agents, request.agents, request.scope, request.projectPath);
     setConfirmState({
       title: t("confirm.updateTitle"),
       confirmLabel: t("confirm.executeUpdate"),
@@ -496,15 +656,28 @@ export default function App() {
         appendCommand(pendingCommand);
         setLogFocus({ commandId: pendingCommand.id, filter: "update" });
         setLogOpen(true);
-        setMutationBusy(true);
         setConfirmState(null);
-        try {
-          const response = await api.skillsUpdate({ ...request, commandId: pendingCommand.id });
-          replaceCommand(pendingCommand.id, response.command);
-          await loadInstalled(skill.scope);
-        } finally {
-          setMutationBusy(false);
-        }
+        await inspectThenRun(
+          "update",
+          [skill.name],
+          skill.scope,
+          request.projectPath,
+          request.agents,
+          t("common.update"),
+          async (overrides) => {
+            const response = await api.skillsUpdate({
+              ...request,
+              commandId: pendingCommand.id,
+              agentSkillDirs: dirs,
+              ...overrides,
+            });
+            replaceCommand(pendingCommand.id, response.command);
+            return response;
+          },
+          async () => {
+            await loadInstalled(skill.scope);
+          },
+        );
       },
     });
   }
@@ -769,6 +942,14 @@ export default function App() {
             onCheckAppUpdate={() => void checkAppUpdate()}
             onDownloadAppUpdate={() => void downloadAppUpdate()}
             onRelaunchApp={() => void relaunchApp()}
+            guardSettings={guardSettings}
+            backups={backups}
+            onGuardSettingsChange={(next) => {
+              void api.setGuardSettings(next).then(setGuardSettings).catch(() => undefined);
+            }}
+            onRestoreBackup={(backupId) => {
+              void api.restoreSkillBackup(backupId).then(() => refreshBackups()).catch(() => undefined);
+            }}
           />
         </div>
 
@@ -819,6 +1000,7 @@ export default function App() {
       </Sheet>
 
       <ConfirmDialog state={confirmState} t={t} onClose={closeConfirm} />
+      <ConflictDialog state={conflictState} t={t} onClose={() => setConflictState(null)} />
       <SkillPreviewDialog
         state={previewState}
         t={t}

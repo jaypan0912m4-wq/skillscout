@@ -80,7 +80,7 @@ export function DashboardView({
             className="btn btn--secondary btn--sm"
             type="button"
             onClick={onCheckAppUpdate}
-            disabled={updateBusy}
+            disabled={updateBusy || appUpdate.phase === "disabled"}
           >
             <RefreshCw size={13} className={updateBusy ? "spin" : ""} />
             {updateBusy ? t("settings.update.phase.checking") : t("settings.update.checkNow")}

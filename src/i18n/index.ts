@@ -1,5 +1,5 @@
 import type { Locale } from "../types";
-import { enUS, zhCN } from "./locales";
+import { enUS, zhCN, zhTW } from "./locales";
 
 export const DEFAULT_LOCALE: Locale = "zh-CN";
 export const LOCALE_STORAGE_KEY = "skillscout:locale";
@@ -12,11 +12,12 @@ export type TFunction = (
 
 const dictionaries = {
   "zh-CN": zhCN,
+  "zh-TW": zhTW,
   "en-US": enUS,
 } satisfies Record<Locale, Record<TranslationKey, string>>;
 
 export function isLocale(value: string | null): value is Locale {
-  return value === "zh-CN" || value === "en-US";
+  return value === "zh-CN" || value === "zh-TW" || value === "en-US";
 }
 
 export function getInitialLocale(): Locale {
