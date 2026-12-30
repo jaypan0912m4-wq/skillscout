@@ -211,6 +211,22 @@ fn backup_preserves_symlink_and_restore_recreates_it() {
 }
 
 #[test]
+fn remove_path_deletes_directory_links_without_touching_the_target() {
+    let home = temp_root("remove-link");
+    write_skill(&home.join("store"), "frontend-design", "# skill");
+    let link = home.join("agent-link");
+    make_dir_link(&home.join("store/frontend-design"), &link);
+
+    super::fs_links::remove_path(&link).unwrap();
+
+    assert!(!super::fs_links::path_exists(&link));
+    assert_eq!(
+        fs::read_to_string(home.join("store/frontend-design/SKILL.md")).unwrap(),
+        "# skill"
+    );
+}
+
+#[test]
 fn backup_copy_does_not_dereference_links() {
     let home = temp_root("copy-link");
     write_skill(&home.join("store"), "frontend-design", "# skill");

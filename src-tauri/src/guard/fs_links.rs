@@ -150,7 +150,8 @@ fn is_windows_junction(path: &Path, metadata: &fs::Metadata) -> bool {
     // Directory junctions report as directories and as reparse points.
     // A true directory symlink also does; prefer junction recreation on Windows
     // because `npx skills` creates junctions there.
-    metadata.is_dir() && path.exists() || metadata.is_dir()
+    let _ = path;
+    metadata.is_dir() || metadata.file_type().is_symlink()
 }
 
 fn create_symlink(link: &Path, target: &Path, target_is_dir: bool) -> io::Result<()> {
@@ -191,10 +192,15 @@ fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
 fn remove_link(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     #[cfg(windows)]
     {
-        if metadata.is_dir() {
-            return fs::remove_dir(path);
+        // Directory junctions and directory symlinks must be removed with
+        // remove_dir. symlink_metadata().is_dir() is not reliable for every
+        // reparse point, and remove_file on a directory junction returns
+        // Access is denied (os error 5).
+        let _ = metadata;
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(dir_error) => fs::remove_file(path).map_err(|_| dir_error),
         }
-        return fs::remove_file(path);
     }
     #[cfg(not(windows))]
     {
