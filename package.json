@@ -1,7 +1,7 @@
 {
   "name": "skillscout",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.0-guard.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -19,7 +19,6 @@
     "@tauri-apps/plugin-dialog": "^2.7.1",
     "@tauri-apps/plugin-opener": "^2.5.4",
     "@tauri-apps/plugin-process": "^2.3.1",
-    "@tauri-apps/plugin-updater": "^2.10.1",
     "@vitejs/plugin-react": "^5.0.4",
     "lucide-react": "^0.468.0",
     "marked": "^18.0.5",

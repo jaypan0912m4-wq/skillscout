@@ -1868,6 +1868,49 @@ dialog.sheet:focus {
   text-align: left;
 }
 
+.conflict-copy {
+  margin: 0;
+  font-size: 13px;
+  color: var(--label-1);
+}
+
+.conflict-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.conflict-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--fill-1);
+  font-size: 12px;
+}
+
+.conflict-item strong {
+  word-break: break-all;
+}
+
+.conflict-override {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+}
+
+.guard-patterns {
+  width: 100%;
+  min-height: 120px;
+  resize: vertical;
+}
+
 /* ───────────────────────── Skill file tree ───────────────────────── */
 .preview-body {
   padding: 0;

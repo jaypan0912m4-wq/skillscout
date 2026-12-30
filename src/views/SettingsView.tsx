@@ -7,6 +7,7 @@ import {
   Network,
   RefreshCw,
   RotateCcw,
+  Shield,
   Timer,
 } from "lucide-react";
 import { CopyButton } from "../components/CopyButton";
@@ -18,7 +19,9 @@ import type { TFunction } from "../i18n";
 import type {
   AgentCatalogResponse,
   AppUpdateState,
+  BackupRecord,
   EnvironmentStatus,
+  GuardSettings,
   Locale,
   Scope,
   UserSettings,
@@ -38,6 +41,10 @@ interface SettingsViewProps {
   onCheckAppUpdate: () => void;
   onDownloadAppUpdate: () => void;
   onRelaunchApp: () => void;
+  guardSettings: GuardSettings;
+  backups: BackupRecord[];
+  onGuardSettingsChange: (settings: GuardSettings) => void;
+  onRestoreBackup: (backupId: string) => void;
 }
 
 function formatDate(value: string | undefined, locale: Locale, fallback: string) {
@@ -74,8 +81,14 @@ function updateStatusLabel(appUpdate: AppUpdateState, t: TFunction) {
       return t("settings.update.phase.error");
     case "unsupported":
       return t("settings.update.phase.unsupported");
-    default:
+    case "disabled":
+      return t("settings.update.phase.disabled");
+    case "idle":
       return t("settings.update.phase.idle");
+    default: {
+      const exhaustive: never = appUpdate.phase;
+      return exhaustive;
+    }
   }
 }
 
@@ -93,6 +106,10 @@ export function SettingsView({
   onCheckAppUpdate,
   onDownloadAppUpdate,
   onRelaunchApp,
+  guardSettings,
+  backups,
+  onGuardSettingsChange,
+  onRestoreBackup,
 }: SettingsViewProps) {
   const universalDir = agentCatalog.agents.find((agent) => agent.isUniversal)?.projectSkillsDir ?? "—";
   const updateProgress = progressPercent(appUpdate);
@@ -124,6 +141,7 @@ export function SettingsView({
               onChange={onLocaleChange}
               options={[
                 { value: "zh-CN", label: "简体中文" },
+                { value: "zh-TW", label: "繁體中文" },
                 { value: "en-US", label: "English" },
               ]}
             />
@@ -162,6 +180,75 @@ export function SettingsView({
             />
           </div>
         </div>
+      </Group>
+
+      <Group title={t("settings.guard.title")}>
+        <div className="setting-row">
+          <IconTile icon={Shield} tone="accent" />
+          <span className="setting-row__label">{t("settings.guard.protected")}</span>
+        </div>
+        <div className="setting-row">
+          <textarea
+            className="input input--mono guard-patterns"
+            value={guardSettings.protectedPatterns.join("\n")}
+            onChange={(event) =>
+              onGuardSettingsChange({
+                ...guardSettings,
+                protectedPatterns: event.target.value
+                  .split(/\r?\n/)
+                  .map((line) => line.trim())
+                  .filter(Boolean),
+              })
+            }
+            spellCheck={false}
+          />
+        </div>
+        <div className="setting-row">
+          <span className="setting-row__label">{t("settings.guard.retention")}</span>
+          <div className="setting-row__control">
+            <input
+              className="input"
+              type="number"
+              min={1}
+              max={100}
+              value={guardSettings.backupRetention}
+              onChange={(event) =>
+                onGuardSettingsChange({
+                  ...guardSettings,
+                  backupRetention: Math.max(1, Number(event.target.value) || 1),
+                })
+              }
+            />
+          </div>
+        </div>
+        <p className="row__desc">{t("settings.guard.hint")}</p>
+      </Group>
+
+      <Group title={t("settings.backup.title")}>
+        {backups.length === 0 ? (
+          <div className="setting-row">
+            <span className="row__value">{t("settings.backup.empty")}</span>
+          </div>
+        ) : (
+          backups.map((backup) => (
+            <div className="setting-row" key={backup.id}>
+              <span className="setting-row__label">
+                {backup.operation} · {backup.skillNames.join(", ") || t("common.none")}
+              </span>
+              <span className="row__value">{formatDate(backup.createdAt, locale, backup.createdAt)}</span>
+              <div className="setting-row__control">
+                <button
+                  className="btn btn--secondary btn--sm"
+                  type="button"
+                  onClick={() => onRestoreBackup(backup.id)}
+                >
+                  <RotateCcw size={13} />
+                  {t("settings.backup.restore")}
+                </button>
+              </div>
+            </div>
+          ))
+        )}
       </Group>
 
       <Group
@@ -208,7 +295,12 @@ export function SettingsView({
         <div className="setting-row">
           <span className="setting-row__label">{t("settings.update.actions")}</span>
           <div className="setting-row__control">
-            <button className="btn btn--secondary btn--sm" type="button" onClick={onCheckAppUpdate} disabled={updateBusy}>
+            <button
+              className="btn btn--secondary btn--sm"
+              type="button"
+              onClick={onCheckAppUpdate}
+              disabled={updateBusy || appUpdate.phase === "disabled"}
+            >
               <RefreshCw size={13} className={appUpdate.phase === "checking" ? "spin" : ""} />
               {t("settings.update.checkNow")}
             </button>
@@ -227,6 +319,13 @@ export function SettingsView({
           </div>
         </div>
       </Group>
+
+      {appUpdate.phase === "disabled" ? (
+        <div className="notice notice--warning">
+          <AlertCircle size={14} />
+          <span>{t("settings.update.disabledCopy")}</span>
+        </div>
+      ) : null}
 
       {appUpdate.error ? (
         <div className="notice notice--danger">

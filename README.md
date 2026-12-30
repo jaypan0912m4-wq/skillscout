@@ -132,9 +132,9 @@ The command log file is named `commands.log` and is written to:
 
 ## Release
 
-This repository includes a GitHub Actions release workflow. Pushing a `v*` tag or manually dispatching the workflow builds desktop bundles for macOS, Windows, and Linux; tag builds also create a draft release and upload the Tauri updater `latest.json` asset.
+This repository includes a GitHub Actions release workflow. Pushing a `v*` tag, opening a pull request, or manually dispatching the workflow builds desktop bundles for macOS, Windows, and Linux. Tag builds create a GitHub Release. The Windows x64 NSIS installer is uploaded as the `skillscout-windows-x64` artifact (`SkillScout_<version>_x64-setup.exe`).
 
-In-app updates are available starting with `v0.1.1`; an installed `v0.1.0` build does not include the updater and cannot update itself to `v0.1.1`.
+This fork disables in-app updates. Upstream SkillScout releases are signed with a private key this fork does not have, and installing them would remove the conflict guard. Install new builds from this repository's GitHub Releases.
 
 Release bundles are built by GitHub Actions. Because the project has not yet integrated platform code signing and notarization, operating systems may show warnings such as "unverified developer" or "unknown publisher". This means the OS cannot verify the publisher identity; only download builds from this repository's GitHub Releases, and continue only after confirming the source is trusted.
 

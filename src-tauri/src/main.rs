@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod command_log;
+mod guard;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +17,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 // 安装/更新要克隆仓库，120 秒会先于 CLI 自身的克隆超时（300 秒）把进程杀掉，
@@ -388,9 +389,10 @@ enum EnvironmentOverall {
     Missing,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Scope {
+    #[default]
     Global,
     Project,
 }
@@ -479,7 +481,7 @@ struct SkillRecord {
     updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SkillInstallRequest {
     source: String,
@@ -489,9 +491,15 @@ struct SkillInstallRequest {
     project_path: Option<String>,
     command_id: Option<String>,
     copy: bool,
+    #[serde(default)]
+    override_conflicts: bool,
+    #[serde(default)]
+    override_protected: bool,
+    #[serde(default)]
+    agent_skill_dirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SkillRemoveRequest {
     skill_name: String,
@@ -499,9 +507,15 @@ struct SkillRemoveRequest {
     scope: Scope,
     project_path: Option<String>,
     command_id: Option<String>,
+    #[serde(default)]
+    override_conflicts: bool,
+    #[serde(default)]
+    override_protected: bool,
+    #[serde(default)]
+    agent_skill_dirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SkillUpdateRequest {
     skill_name: String,
@@ -509,6 +523,12 @@ struct SkillUpdateRequest {
     scope: Scope,
     project_path: Option<String>,
     command_id: Option<String>,
+    #[serde(default)]
+    override_conflicts: bool,
+    #[serde(default)]
+    override_protected: bool,
+    #[serde(default)]
+    agent_skill_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -533,6 +553,12 @@ struct SkillsListResponse {
 struct SkillsMutationResponse {
     affected: Vec<SkillRecord>,
     command: CommandResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_report: Option<guard::ConflictReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_id: Option<String>,
+    #[serde(default)]
+    blocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,7 +693,6 @@ fn main() {
     tauri::Builder::default()
         .plugin(command_log::plugin())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
@@ -685,7 +710,12 @@ fn main() {
             check_symlink_paths,
             skill_tree,
             read_skill_file,
-            set_network_proxy
+            set_network_proxy,
+            inspect_skill_mutation,
+            list_skill_backups,
+            restore_skill_backup,
+            get_guard_settings,
+            set_guard_settings
         ])
         .run(tauri::generate_context!())
         .expect("failed to run SkillScout");
@@ -781,6 +811,64 @@ fn set_network_proxy(proxy: Option<String>) -> Result<(), String> {
         *guard = normalized;
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn inspect_skill_mutation(
+    app: AppHandle,
+    request: guard::MutationInspectRequest,
+) -> Result<guard::ConflictReport, String> {
+    run_blocking(move || {
+        let context = guard_context(&app)?;
+        let settings = guard::load_guard_settings(&context.settings_path());
+        guard::inspect_mutation(&context.home_dir, &request, &settings)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_skill_backups(app: AppHandle) -> Result<Vec<guard::BackupRecord>, String> {
+    run_blocking(move || {
+        let context = guard_context(&app)?;
+        guard::list_snapshots(&context.backups_dir())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn restore_skill_backup(
+    app: AppHandle,
+    backup_id: String,
+) -> Result<guard::BackupRecord, String> {
+    run_blocking(move || {
+        let context = guard_context(&app)?;
+        guard::restore_snapshot(&context.backups_dir(), &backup_id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_guard_settings(app: AppHandle) -> Result<guard::GuardSettings, String> {
+    run_blocking(move || {
+        let context = guard_context(&app)?;
+        Ok(guard::load_guard_settings(&context.settings_path()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_guard_settings(
+    app: AppHandle,
+    settings: guard::GuardSettings,
+) -> Result<guard::GuardSettings, String> {
+    run_blocking(move || {
+        let context = guard_context(&app)?;
+        guard::protected::validate_protected_patterns(&settings.protected_patterns)?;
+        guard::save_guard_settings(&context.settings_path(), &settings)?;
+        guard::enforce_retention(&context.backups_dir(), settings.backup_retention)?;
+        Ok(guard::load_guard_settings(&context.settings_path()))
+    })
+    .await
 }
 
 fn skill_tree_blocking(path: String) -> Result<SkillTreeResponse, String> {
@@ -1246,6 +1334,123 @@ fn build_update_args(request: &SkillUpdateRequest) -> Vec<String> {
     args
 }
 
+fn guard_context(app: &AppHandle) -> Result<guard::GuardContext, String> {
+    let home_dir =
+        guard::home_dir().ok_or_else(|| "Unable to resolve the user home directory".to_string())?;
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Unable to resolve app data directory: {error}"))?;
+    Ok(guard::GuardContext {
+        home_dir,
+        app_data_dir,
+    })
+}
+
+fn inspect_request_from_parts(
+    kind: guard::MutationKind,
+    skill_names: Vec<String>,
+    scope: &Scope,
+    project_path: Option<String>,
+    agent_skill_dirs: Vec<String>,
+) -> guard::MutationInspectRequest {
+    guard::MutationInspectRequest {
+        kind,
+        skill_names,
+        scope: match scope {
+            Scope::Global => "global".to_string(),
+            Scope::Project => "project".to_string(),
+        },
+        project_path,
+        agent_skill_dirs,
+    }
+}
+
+fn blocked_mutation_response(
+    args: Vec<String>,
+    report: guard::ConflictReport,
+    message: String,
+) -> SkillsMutationResponse {
+    SkillsMutationResponse {
+        affected: Vec::new(),
+        command: failed_command_result(args, message),
+        conflict_report: Some(report),
+        backup_id: None,
+        blocked: true,
+    }
+}
+
+fn prepare_mutation(
+    app: &AppHandle,
+    args: &[String],
+    inspect: guard::MutationInspectRequest,
+    override_conflicts: bool,
+    override_protected: bool,
+    operation: &str,
+) -> Result<Option<String>, SkillsMutationResponse> {
+    let context = match guard_context(app) {
+        Ok(context) => context,
+        Err(error) => {
+            return Err(SkillsMutationResponse {
+                affected: Vec::new(),
+                command: failed_command_result(args.to_vec(), error),
+                conflict_report: None,
+                backup_id: None,
+                blocked: true,
+            });
+        }
+    };
+    let settings = guard::load_guard_settings(&context.settings_path());
+    let report = match guard::inspect_mutation(&context.home_dir, &inspect, &settings) {
+        Ok(report) => report,
+        Err(error) => {
+            return Err(SkillsMutationResponse {
+                affected: Vec::new(),
+                command: failed_command_result(args.to_vec(), error),
+                conflict_report: None,
+                backup_id: None,
+                blocked: true,
+            });
+        }
+    };
+
+    if report.has_conflicts() && !override_conflicts {
+        return Err(blocked_mutation_response(
+            args.to_vec(),
+            report,
+            "Skill mutation blocked because a conflict was found.".to_string(),
+        ));
+    }
+    if report.requires_protected_override && !override_protected {
+        return Err(blocked_mutation_response(
+            args.to_vec(),
+            report,
+            "Skill mutation blocked because a protected skill would be changed.".to_string(),
+        ));
+    }
+
+    match guard::create_snapshot(
+        &context.backups_dir(),
+        &context.home_dir,
+        operation,
+        &inspect.skill_names,
+        &report.affected_paths,
+        settings.backup_retention,
+    ) {
+        Ok(record) => Ok(Some(record.id)),
+        Err(error) => Err(SkillsMutationResponse {
+            affected: Vec::new(),
+            command: failed_command_result(
+                args.to_vec(),
+                format!("Backup failed; the CLI was not run: {error}"),
+            ),
+            conflict_report: None,
+            backup_id: None,
+            blocked: true,
+        }),
+    }
+}
+
 fn skills_add_blocking(app: AppHandle, request: SkillInstallRequest) -> SkillsMutationResponse {
     let args = build_add_args(&request);
     let project_cwd = match project_cwd_for_scope(
@@ -1258,8 +1463,29 @@ fn skills_add_blocking(app: AppHandle, request: SkillInstallRequest) -> SkillsMu
             return SkillsMutationResponse {
                 affected: Vec::new(),
                 command: failed_command_result(args, error),
+                conflict_report: None,
+                backup_id: None,
+                blocked: false,
             };
         }
+    };
+
+    let backup_id = match prepare_mutation(
+        &app,
+        &args,
+        inspect_request_from_parts(
+            guard::MutationKind::Install,
+            request.skill_names.clone(),
+            &request.scope,
+            request.project_path.clone(),
+            request.agent_skill_dirs.clone(),
+        ),
+        request.override_conflicts,
+        request.override_protected,
+        "install",
+    ) {
+        Ok(backup_id) => backup_id,
+        Err(blocked) => return blocked,
     };
 
     let command = run_command_with_cwd_and_stream(
@@ -1283,7 +1509,13 @@ fn skills_add_blocking(app: AppHandle, request: SkillInstallRequest) -> SkillsMu
         })
         .collect();
 
-    SkillsMutationResponse { affected, command }
+    SkillsMutationResponse {
+        affected,
+        command,
+        conflict_report: None,
+        backup_id,
+        blocked: false,
+    }
 }
 
 fn project_cwd_for_scope(
@@ -1344,8 +1576,29 @@ fn skills_remove_blocking(app: AppHandle, request: SkillRemoveRequest) -> Skills
             return SkillsMutationResponse {
                 affected: Vec::new(),
                 command: failed_command_result(args, error),
+                conflict_report: None,
+                backup_id: None,
+                blocked: false,
             };
         }
+    };
+
+    let backup_id = match prepare_mutation(
+        &app,
+        &args,
+        inspect_request_from_parts(
+            guard::MutationKind::Remove,
+            vec![request.skill_name.clone()],
+            &request.scope,
+            request.project_path.clone(),
+            request.agent_skill_dirs.clone(),
+        ),
+        request.override_conflicts,
+        request.override_protected,
+        "remove",
+    ) {
+        Ok(backup_id) => backup_id,
+        Err(blocked) => return blocked,
     };
 
     let mut command = run_command_with_cwd_and_stream(
@@ -1366,7 +1619,13 @@ fn skills_remove_blocking(app: AppHandle, request: SkillRemoveRequest) -> Skills
         updated_at: None,
     }];
 
-    SkillsMutationResponse { affected, command }
+    SkillsMutationResponse {
+        affected,
+        command,
+        conflict_report: None,
+        backup_id,
+        blocked: false,
+    }
 }
 
 fn remove_unlinked_skill(
@@ -1473,8 +1732,29 @@ fn skills_update_blocking(app: AppHandle, request: SkillUpdateRequest) -> Skills
             return SkillsMutationResponse {
                 affected: Vec::new(),
                 command: failed_command_result(args, error),
+                conflict_report: None,
+                backup_id: None,
+                blocked: false,
             };
         }
+    };
+
+    let backup_id = match prepare_mutation(
+        &app,
+        &args,
+        inspect_request_from_parts(
+            guard::MutationKind::Update,
+            vec![request.skill_name.clone()],
+            &request.scope,
+            request.project_path.clone(),
+            request.agent_skill_dirs.clone(),
+        ),
+        request.override_conflicts,
+        request.override_protected,
+        "update",
+    ) {
+        Ok(backup_id) => backup_id,
+        Err(blocked) => return blocked,
     };
 
     let command = run_command_with_cwd_and_stream(
@@ -1494,7 +1774,13 @@ fn skills_update_blocking(app: AppHandle, request: SkillUpdateRequest) -> Skills
         updated_at: Some(now_iso()),
     }];
 
-    SkillsMutationResponse { affected, command }
+    SkillsMutationResponse {
+        affected,
+        command,
+        conflict_report: None,
+        backup_id,
+        blocked: false,
+    }
 }
 
 fn run_skills_raw_blocking(args: Vec<String>) -> Result<CommandResult, String> {
@@ -1511,8 +1797,14 @@ fn run_skills_raw_blocking(args: Vec<String>) -> Result<CommandResult, String> {
         return Err("subcommand is not allowed".to_string());
     }
 
-    let final_args = normalize_skills_command_args(args);
+    if matches!(subcommand, Some("add") | Some("remove") | Some("update")) {
+        return Err(
+            "Install, update, and remove must go through the guarded SkillScout commands so conflicts can be checked and a backup taken."
+                .to_string(),
+        );
+    }
 
+    let final_args = normalize_skills_command_args(args);
     Ok(run_command(final_args, None))
 }
 
@@ -1600,8 +1892,7 @@ fn read_last_selected_agents() -> Vec<String> {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    env::var_os(key).map(PathBuf::from)
+    guard::home_dir()
 }
 
 fn command_to_check(name: &str, result: &CommandResult) -> EnvironmentCheck {
@@ -1659,10 +1950,7 @@ fn normalize_proxy_url(proxy: Option<String>) -> Result<Option<String>, String> 
 }
 
 fn network_proxy() -> Option<String> {
-    NETWORK_PROXY
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
+    NETWORK_PROXY.lock().ok().and_then(|guard| guard.clone())
 }
 
 /// 把代理写进子进程环境：git（clone）、npm（npx 拉包）、Node（CLI 内置 fetch）各认一套变量，
@@ -2127,11 +2415,11 @@ fn command_invocation(command_name: &str) -> CommandInvocation {
 }
 
 fn is_npx_command(command_name: &str) -> bool {
-    Path::new(command_name)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name.eq_ignore_ascii_case("npx") || name.eq_ignore_ascii_case("npx.cmd"))
-        .unwrap_or(false)
+    let file_name = command_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command_name);
+    file_name.eq_ignore_ascii_case("npx") || file_name.eq_ignore_ascii_case("npx.cmd")
 }
 
 fn resolve_npx_cli_path() -> Option<PathBuf> {
@@ -2403,8 +2691,14 @@ mod tests {
             let page = tauri::async_runtime::block_on(skills_leaderboard(view.to_string(), 0))
                 .unwrap_or_else(|error| panic!("{view} 请求失败：{error}"));
             assert!(!page.skills.is_empty(), "{view} 返回空列表");
-            assert!(page.total > page.skills.len() as u64, "{view} total 应大于首页条数");
-            println!("{view}: first={} total={} hasMore={}", page.skills[0].name, page.total, page.has_more);
+            assert!(
+                page.total > page.skills.len() as u64,
+                "{view} total 应大于首页条数"
+            );
+            println!(
+                "{view}: first={} total={} hasMore={}",
+                page.skills[0].name, page.total, page.has_more
+            );
         }
     }
 
@@ -2463,7 +2757,15 @@ mod tests {
         let package_dir = dir.join("node_modules").join("skills");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&package_dir).unwrap();
-        fs::write(bin_dir.join("skills.cmd"), "").unwrap();
+        fs::write(
+            bin_dir.join(if cfg!(windows) {
+                "skills.cmd"
+            } else {
+                "skills"
+            }),
+            "",
+        )
+        .unwrap();
         fs::write(package_dir.join("package.json"), r#"{"name":"skills"}"#).unwrap();
 
         let previous_path = env::var_os("PATH");
@@ -3055,6 +3357,7 @@ mod tests {
             project_path: None,
             command_id: None,
             copy: false,
+            ..Default::default()
         };
         let args = build_add_args(&req);
         assert_eq!(
@@ -3079,6 +3382,7 @@ mod tests {
             project_path: None,
             command_id: None,
             copy: false,
+            ..Default::default()
         };
         let args = build_add_args(&req);
         assert_eq!(args[3], "https://github.com/heygen-com/hyperframes");
@@ -3096,6 +3400,7 @@ mod tests {
             project_path: None,
             command_id: None,
             copy: false,
+            ..Default::default()
         };
         let args = build_add_args(&req);
         assert_eq!(args[3], "heygen-com/hyperframes@hyperframes");
@@ -3112,6 +3417,7 @@ mod tests {
             project_path: None,
             command_id: None,
             copy: true,
+            ..Default::default()
         };
         let args = build_add_args(&req);
         assert!(args.contains(&"-p".to_string()));
@@ -3128,6 +3434,7 @@ mod tests {
             project_path: None,
             command_id: None,
             copy: false,
+            ..Default::default()
         };
         let args = build_add_args(&req);
         let idx = args.iter().position(|a| a == "--agent").unwrap();
@@ -3144,6 +3451,7 @@ mod tests {
             scope: Scope::Global,
             project_path: None,
             command_id: None,
+            ..Default::default()
         };
         let args = build_remove_args(&req);
         assert_eq!(
@@ -3162,6 +3470,7 @@ mod tests {
             scope: Scope::Global,
             project_path: None,
             command_id: None,
+            ..Default::default()
         };
         let args = build_remove_args(&req);
         let idx = args.iter().position(|a| a == "--agent").unwrap();
@@ -3176,6 +3485,7 @@ mod tests {
             scope: Scope::Global,
             project_path: None,
             command_id: None,
+            ..Default::default()
         };
         let args = build_remove_args_with_agents(&req, false);
         assert_eq!(&args[..4], &["--yes", "skills", "remove", "x"]);
@@ -3192,6 +3502,7 @@ mod tests {
             scope: Scope::Project,
             project_path: None,
             command_id: None,
+            ..Default::default()
         };
         let args = build_remove_args(&req);
         assert!(args.contains(&"-p".to_string()));
@@ -3251,6 +3562,7 @@ mod tests {
             scope: Scope::Global,
             project_path: None,
             command_id: None,
+            ..Default::default()
         };
         let args = build_update_args(&req);
         assert_eq!(&args[..4], &["--yes", "skills", "update", "my-skill"]);
@@ -3268,11 +3580,9 @@ mod tests {
             scope: Scope::Global,
             project_path: None,
             command_id: None,
+            ..Default::default()
         };
         let args = build_update_args(&req);
-        assert_eq!(
-            args,
-            vec!["--yes", "skills", "update", "x", "-g", "-y"]
-        );
+        assert_eq!(args, vec!["--yes", "skills", "update", "x", "-g", "-y"]);
     }
 }

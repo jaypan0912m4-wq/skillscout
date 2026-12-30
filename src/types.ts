@@ -1,4 +1,4 @@
-export type Locale = "zh-CN" | "en-US";
+export type Locale = "zh-CN" | "zh-TW" | "en-US";
 
 export type ViewId = "dashboard" | "discover" | "search" | "installed" | "settings";
 
@@ -22,7 +22,8 @@ export type AppUpdatePhase =
   | "downloading"
   | "readyToRelaunch"
   | "error"
-  | "unsupported";
+  | "unsupported"
+  | "disabled";
 
 export interface AppUpdateInfo {
   currentVersion: string;
@@ -144,6 +145,9 @@ export interface SkillInstallRequest {
   projectPath?: string;
   commandId?: string;
   copy: boolean;
+  overrideConflicts?: boolean;
+  overrideProtected?: boolean;
+  agentSkillDirs?: string[];
 }
 
 export interface CommandOutputEvent {
@@ -158,6 +162,9 @@ export interface SkillRemoveRequest {
   scope: Scope;
   projectPath?: string;
   commandId?: string;
+  overrideConflicts?: boolean;
+  overrideProtected?: boolean;
+  agentSkillDirs?: string[];
 }
 
 export interface SkillUpdateRequest {
@@ -166,6 +173,9 @@ export interface SkillUpdateRequest {
   scope: Scope;
   projectPath?: string;
   commandId?: string;
+  overrideConflicts?: boolean;
+  overrideProtected?: boolean;
+  agentSkillDirs?: string[];
 }
 
 export type AgentDetectionStatus = "detected" | "missing" | "unknown";
@@ -225,4 +235,52 @@ export interface SkillsListResponse {
 export interface SkillsMutationResponse {
   affected: SkillRecord[];
   command: CommandResult;
+  conflictReport?: ConflictReport;
+  backupId?: string;
+  blocked?: boolean;
+}
+
+export type MutationKind = "install" | "update" | "remove";
+
+export interface MutationInspectRequest {
+  kind: MutationKind;
+  skillNames: string[];
+  scope: Scope;
+  projectPath?: string;
+  agentSkillDirs?: string[];
+}
+
+export interface ConflictItem {
+  path: string;
+  skillName: string;
+  owner: string;
+  reasons: string[];
+  protected: boolean;
+}
+
+export interface ConflictReport {
+  conflicts: ConflictItem[];
+  affectedPaths: string[];
+  requiresProtectedOverride: boolean;
+}
+
+export interface GuardSettings {
+  protectedPatterns: string[];
+  backupRetention: number;
+}
+
+export interface BackupEntry {
+  originalPath: string;
+  storedName: string;
+  existed: boolean;
+  kind: string;
+  linkTarget?: string;
+}
+
+export interface BackupRecord {
+  id: string;
+  createdAt: string;
+  operation: string;
+  skillNames: string[];
+  entries: BackupEntry[];
 }
